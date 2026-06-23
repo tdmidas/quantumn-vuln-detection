@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+venv/
+.env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Large binary files (keep in cache but exclude huge ones)
+cache/graphcodebert_emb.npz
+tools/joern-cli/
+tools/joern-cli.zip
+tools/all.cpg.bin
+tools/all_py/
+tools/cpg_graphml/
+*.cpg.bin
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Reference materials (PDFs, research notes)
+*.pdf
+_*.txt
+rnn-quantumn.txt
+
+# Gemini
+.gemini/
