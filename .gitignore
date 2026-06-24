@@ -38,3 +38,13 @@ rnn-quantumn.txt
 
 # Gemini
 .gemini/
+tools/cpg_export/
+
+cache/joern_cpg.tsv
+cache/joern_cpg.pkl
+workspace/
+cache/joern_cpg_compact.pkl
+
+# tooling / logs
+.codegraph/
+cache/*.log

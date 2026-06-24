@@ -83,6 +83,33 @@ def grouped_split(df: pd.DataFrame, holdout_repos: list[str]) -> pd.Series:
     return df["repo"].isin(holdout_repos)
 
 
+def split_3way(df: pd.DataFrame, ratios=(0.70, 0.15, 0.15),
+               seed: int = 0) -> pd.DataFrame:
+    """Stratified train/val/test over the WHOLE pooled dataset.
+
+    Ignores the dataset's official train/test split: pools every row and assigns
+    each to exactly one fold, stratified by label so each fold keeps the global
+    class ratio. Returns a copy of `df` with an added `fold` column in
+    {'train','val','test'}. Deterministic given `seed`.
+    """
+    assert abs(sum(ratios) - 1.0) < 1e-9, "ratios must sum to 1"
+    rng = np.random.default_rng(seed)
+    fold = np.empty(len(df), dtype=object)
+    labels = df["label"].to_numpy()
+    pos = np.arange(len(df))
+    for lab in np.unique(labels):
+        idx = rng.permutation(pos[labels == lab])
+        n = len(idx)
+        n_tr = int(round(ratios[0] * n))
+        n_va = int(round(ratios[1] * n))
+        fold[idx[:n_tr]] = "train"
+        fold[idx[n_tr:n_tr + n_va]] = "val"
+        fold[idx[n_tr + n_va:]] = "test"
+    out = df.copy()
+    out["fold"] = fold
+    return out
+
+
 if __name__ == "__main__":
     df = load()
     print("rows:", len(df))

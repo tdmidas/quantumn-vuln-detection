@@ -18,6 +18,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from tqdm import tqdm
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
@@ -27,7 +28,7 @@ from torch_geometric.nn import GATConv, global_mean_pool
 
 from . import data as D
 from . import embed as E  # noqa: F401  (kept for parity; unused here)
-from . import cpg as CPG
+from . import joern_cpg as JCPG
 from . import qkernel as QK
 from . import metrics as M
 from .pipeline import _primary_cwe
@@ -39,16 +40,15 @@ np.random.seed(0)
 
 D_EMB, HID, HEADS, NLAYER, D_Q = 32, 64, 4, 2, 128
 N_QUBITS = 8
-TRAIN_N, VAL_N, TEST_N = 1400, 300, 500
+SPLIT_SEED = 0
 
 
 # --------------------------------------------------------------------------- #
 # CPG -> PyG graph
 # --------------------------------------------------------------------------- #
-def to_pyg(code, vocab):
-    try:
-        g = CPG.build_cpg(code)
-    except Exception:  # noqa: BLE001
+def to_pyg(uid, vocab):
+    g = JCPG.get(int(uid))                            # real Joern CPG (AST+CFG)
+    if g is None:
         return None
     nodes = list(g.nodes())
     if len(nodes) < 2:
@@ -64,29 +64,19 @@ def to_pyg(code, vocab):
     return Data(x=x, edge_index=edge_index)
 
 
-def build_vocab(codes):
-    vocab = {}
-    for c in codes:
-        try:
-            g = CPG.build_cpg(c)
-        except Exception:  # noqa: BLE001
-            continue
-        for n in g.nodes():
-            lab = str(g.nodes[n].get("label", "?"))
-            vocab.setdefault(lab, len(vocab) + 1)
-    return vocab
+def build_vocab(codes=None):
+    """Joern node-type vocab ({label -> 1-based id}); arg kept for call-site
+    compatibility but ignored (the label set is fixed and finite)."""
+    return JCPG.label_vocab()
 
 
-def make_split(df, split, n, seed, vocab):
-    sub = df[df.split == split]
-    rng = np.random.default_rng(seed)
-    pos = rng.choice(sub[sub.label == 1].index, n // 2, replace=False)
-    neg = rng.choice(sub[sub.label == 0].index, n - len(pos), replace=False)
-    idx = np.concatenate([pos, neg]); rng.shuffle(idx)
-    rows = df.loc[idx]
+def make_split(df, fold, vocab):
+    """Build PyG graphs for every row in the given 70/15/15 fold."""
+    rows = df[df.fold == fold]
     data, y, cwe = [], [], []
-    for _, r in rows.iterrows():
-        d = to_pyg(r["code"], vocab)
+    for _, r in tqdm(rows.iterrows(), total=len(rows),
+                     desc=f"graphs[{fold}]", leave=False, mininterval=3):
+        d = to_pyg(int(r["uid"]), vocab)
         if d is None:
             continue
         d.y = torch.tensor([int(r["label"])])
@@ -122,7 +112,7 @@ class _Head(nn.Module):
         return self.net(x)
 
 
-def train_encoder(train_data, ytr, val_data, yva, vocab, epochs=40):
+def train_encoder(train_data, ytr, val_data, yva, vocab, epochs=30):
     enc = GATEncoder(len(vocab)).to(DEV)
     head = _Head(D_Q).to(DEV)
     opt = torch.optim.Adam(list(enc.parameters()) + list(head.parameters()),
@@ -213,7 +203,7 @@ class QuantumPAG(nn.Module):
 
 
 def train_head(model, q, y, qva, yva, Mt, scores=None, scores_va=None,
-               epochs=120):
+               epochs=30):
     q = torch.tensor(q, device=DEV); qva_t = torch.tensor(qva, device=DEV)
     yt = torch.tensor(y, device=DEV)
     w = torch.tensor([1.0, float((y == 0).sum() / max(1, (y == 1).sum()))],
@@ -264,13 +254,13 @@ def quantum_scores(qk, q, Mproto, scaler, pca, kind="fidelity"):
 
 def run():
     df = D.load()
-    print("building vocab + graphs ...", flush=True)
-    seed_rows = df[df.split == "train"].sample(2000, random_state=0)
-    vocab = build_vocab(seed_rows["code"].tolist())
+    df = D.split_3way(df, seed=SPLIT_SEED)
+    print("building graphs (full 70/15/15, Joern CPG) ...", flush=True)
+    vocab = build_vocab()
     print(f"  vocab size = {len(vocab)}", flush=True)
-    tr_d, ytr, ctr = make_split(df, "train", TRAIN_N, 1, vocab)
-    va_d, yva, cva = make_split(df, "train", VAL_N, 2, vocab)
-    te_d, yte, cte = make_split(df, "test", TEST_N, 3, vocab)
+    tr_d, ytr, ctr = make_split(df, "train", vocab)
+    va_d, yva, cva = make_split(df, "val", vocab)
+    te_d, yte, cte = make_split(df, "test", vocab)
     print(f"  graphs: train={len(ytr)} val={len(yva)} test={len(yte)}",
           flush=True)
 
@@ -311,7 +301,7 @@ def run():
     return res, (len(ytr), len(yva), len(yte))
 
 
-def _train_qonly(head, qtr, ytr, qva, yva, epochs=120):
+def _train_qonly(head, qtr, ytr, qva, yva, epochs=30):
     q = torch.tensor(qtr, device=DEV); yt = torch.tensor(ytr, device=DEV)
     w = torch.tensor([1.0, float((ytr == 0).sum() / max(1, (ytr == 1).sum()))],
                      device=DEV)

@@ -11,14 +11,17 @@ so the quantum kernel scales to a few thousand samples on a laptop.
 from __future__ import annotations
 import numpy as np
 import pennylane as qml
+from tqdm import tqdm
 from sklearn.metrics.pairwise import rbf_kernel, linear_kernel
+
+from .qdevice import state_device
 
 
 class QuantumKernel:
     def __init__(self, n_qubits: int = 8, reps: int = 2) -> None:
         self.n = n_qubits
         self.reps = reps
-        self.dev = qml.device("default.qubit", wires=n_qubits)
+        self.dev = state_device(n_qubits)         # lightning.gpu if available
         self._state = qml.QNode(self._circuit, self.dev)
 
     def _feature_map(self, x) -> None:
@@ -37,7 +40,9 @@ class QuantumKernel:
 
     def statevectors(self, X: np.ndarray) -> np.ndarray:
         """Return (N, 2^n) complex statevectors for rows of X."""
-        return np.stack([np.asarray(self._state(x)) for x in X])
+        it = X if len(X) < 500 else tqdm(X, desc="statevectors",
+                                         leave=False, mininterval=5)
+        return np.stack([np.asarray(self._state(x)) for x in it])
 
     def matrix(self, A: np.ndarray, B: np.ndarray | None = None,
                SA: np.ndarray | None = None,

@@ -10,25 +10,28 @@ real-world Python -> expect much lower, and not directly comparable. We compare
 QCNN against a classical MLP on the SAME features for a fair read.
 """
 from __future__ import annotations
+import time
 import warnings
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import pennylane as qml
+from tqdm import tqdm
 from sklearn.metrics import f1_score
 
 from . import data as D
 from . import embed as E
 from . import metrics as M
+from .qdevice import make_device
 
 warnings.filterwarnings("ignore")
 N_Q = 8
-DEV_Q = "cpu"
-TRAIN_N, VAL_N, TEST_N = 1200, 300, 500
-EPOCHS, SEEDS = 40, [0, 1, 2]
+SPLIT_SEED = 0
+EPOCHS, SEEDS = 30, [0]
 
-_dev = qml.device("default.qubit", wires=N_Q)
+# lightning.gpu (GPU) if available, else default.qubit (CPU)
+_dev, _DIFF, DEV_Q = make_device(N_Q)
 
 
 def _conv(p, a, b):
@@ -42,7 +45,7 @@ def _pool(p, src, dst):
     qml.RY(p[0], dst)
 
 
-@qml.qnode(_dev, interface="torch", diff_method="backprop")
+@qml.qnode(_dev, interface="torch", diff_method=_DIFF)
 def _qcnn(inputs, weights):
     qml.AngleEmbedding(inputs, wires=range(N_Q), rotation="Y")
     w = weights
@@ -110,17 +113,13 @@ class ClassicalCNN(nn.Module):
         return self.mlp(a.mean(dim=1))
 
 
-def _balanced(df, split, n, seed):
-    sub = df[df.split == split]
-    rng = np.random.default_rng(seed)
-    pos = rng.choice(sub[sub.label == 1].index, n // 2, replace=False)
-    neg = rng.choice(sub[sub.label == 0].index, n - len(pos), replace=False)
-    idx = np.concatenate([pos, neg]); rng.shuffle(idx)
-    rows = df.loc[idx]
+def _fold(df, fold):
+    """Embeddings + labels for every row in the given 70/15/15 fold."""
+    rows = df[df.fold == fold]
     return E.get_matrix(rows["code"].tolist()), rows["label"].to_numpy()
 
 
-def train_eval(model, Xtr, ytr, Xva, yva, Xte, yte, dev):
+def train_eval(model, Xtr, ytr, Xva, yva, Xte, yte, dev, tag=""):
     model = model.to(dev)
     Xtr_t = torch.tensor(Xtr, dtype=torch.float32, device=dev)
     ytr_t = torch.tensor(ytr, device=dev)
@@ -132,7 +131,9 @@ def train_eval(model, Xtr, ytr, Xva, yva, Xte, yte, dev):
     for ep in range(EPOCHS):
         model.train()
         perm = torch.randperm(len(ytr))
-        for j in range(0, len(ytr), bs):
+        t0 = time.time()
+        for j in tqdm(range(0, len(ytr), bs), desc=f"{tag} ep{ep+1}/{EPOCHS}",
+                      leave=False, mininterval=5):
             idx = perm[j:j + bs]
             opt.zero_grad()
             loss = F.cross_entropy(model(Xtr_t[idx]), ytr_t[idx], weight=w)
@@ -142,6 +143,8 @@ def train_eval(model, Xtr, ytr, Xva, yva, Xte, yte, dev):
             sv = torch.softmax(model(torch.tensor(Xva, dtype=torch.float32,
                                device=dev)), 1)[:, 1].cpu().numpy()
         f1 = f1_score(yva, (sv > 0.5).astype(int), zero_division=0)
+        print(f"    {tag} epoch {ep+1}/{EPOCHS} val_f1={f1:.3f} "
+              f"({time.time()-t0:.0f}s)", flush=True)
         if f1 > best:
             best = f1; st = {k: v.detach().clone()
                              for k, v in model.state_dict().items()}
@@ -155,20 +158,23 @@ def train_eval(model, Xtr, ytr, Xva, yva, Xte, yte, dev):
 
 def run():
     df = D.load()
+    df = D.split_3way(df, seed=SPLIT_SEED)
+    # full 70/15/15 features built once; seeds only vary model init
+    Xtr, ytr = _fold(df, "train")
+    Xva, yva = _fold(df, "val")
+    Xte, yte = _fold(df, "test")
+    print(f"tr/va/te = {len(ytr)}/{len(yva)}/{len(yte)}", flush=True)
     agg = {"QCNN (paper)": {}, "ClassicalCNN (same front-end)": {}}
     for seed in SEEDS:
-        Xtr, ytr = _balanced(df, "train", TRAIN_N, 10 + seed)
-        Xva, yva = _balanced(df, "train", VAL_N, 50 + seed)
-        Xte, yte = _balanced(df, "test", TEST_N, 90 + seed)
-        print(f"[seed {seed}] tr/va/te = {len(ytr)}/{len(yva)}/{len(yte)}",
-              flush=True)
         torch.manual_seed(seed)
         for name, model, dev in [
             ("QCNN (paper)", QCNN(), DEV_Q),
             ("ClassicalCNN (same front-end)", ClassicalCNN(),
              "cuda" if torch.cuda.is_available() else "cpu"),
         ]:
-            m = train_eval(model, Xtr, ytr, Xva, yva, Xte, yte, dev)
+            print(f"  [seed {seed}] training {name} ...", flush=True)
+            m = train_eval(model, Xtr, ytr, Xva, yva, Xte, yte, dev,
+                           tag=f"{name[:12]} s{seed}")
             for k, v in m.items():
                 agg[name].setdefault(k, []).append(v)
             print(f"  {name:30s} F1={m['F1']:.3f} AUPR={m['AUPR']:.3f}",
@@ -192,7 +198,7 @@ if __name__ == "__main__":
     print(f"QCNN weights = {_N_WEIGHTS}")
     agg = run()
     print(f"\n===== QCNN (paper) vs Classical, {len(SEEDS)} seeds, "
-          f"test n={TEST_N} =====")
+          f"full 70/15/15 =====")
     _fmt(agg)
     import json, os
     p = os.path.join(os.path.dirname(__file__), "..", "cache", "qcnn.json")

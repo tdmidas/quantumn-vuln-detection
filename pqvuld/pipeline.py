@@ -14,6 +14,7 @@ import json
 import os
 import warnings
 import numpy as np
+from tqdm import tqdm
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
@@ -21,7 +22,7 @@ from sklearn.metrics import f1_score
 
 from . import data as D
 from . import embed as E
-from . import cpg as CPG
+from . import joern_cpg as JCPG
 from . import qwalk as QW
 from . import qkernel as QK
 from . import metrics as M
@@ -29,33 +30,20 @@ from . import metrics as M
 warnings.filterwarnings("ignore")
 RNG = np.random.default_rng(0)
 N_QUBITS = 8
-TRAIN_N, VAL_N, TEST_N = 500, 150, 300
+SPLIT_SEED = 0
 RESULTS = os.path.join(os.path.dirname(__file__), "..", "cache", "results.json")
 
 
 # --------------------------------------------------------------------------- #
 # feature building
 # --------------------------------------------------------------------------- #
-def _sample(df, split, n, seed):
-    sub = df[df.split == split]
-    pos = sub[sub.label == 1]
-    neg = sub[sub.label == 0]
-    k = n // 2
-    rng = np.random.default_rng(seed)
-    pi = rng.choice(pos.index, min(k, len(pos)), replace=False)
-    ni = rng.choice(neg.index, min(n - len(pi), len(neg)), replace=False)
-    idx = np.concatenate([pi, ni])
-    rng.shuffle(idx)
-    return df.loc[idx]
-
-
 def build_features(rows):
     """Return dict of per-sample features; drop rows whose CPG fails."""
     qsig, cwsig, wlf, codes, labels, keep = [], [], [], [], [], []
-    for _, r in rows.iterrows():
-        try:
-            g = CPG.build_cpg(r["code"])
-        except Exception:  # noqa: BLE001
+    for _, r in tqdm(rows.iterrows(), total=len(rows), desc="build_features",
+                     leave=False, mininterval=5):
+        g = JCPG.get(int(r["uid"]))      # real Joern CPG (AST+CFG) for this uid
+        if g is None:
             continue
         sq = QW.walk_signature(g, "quantum")
         sc = QW.walk_signature(g, "classical")
@@ -123,10 +111,11 @@ def _eval_rbf(Xtr, ytr, Xva, yva, Xte, yte):
 # --------------------------------------------------------------------------- #
 def run_main():
     df = D.load()
-    print("building features (train/val/test) ...", flush=True)
-    tr = build_features(_sample(df, "train", TRAIN_N, 1))
-    va = build_features(_sample(df, "train", VAL_N, 2))
-    te = build_features(_sample(df, "test", TEST_N, 3))
+    df = D.split_3way(df, seed=SPLIT_SEED)
+    print("building features (full 70/15/15, train/val/test) ...", flush=True)
+    tr = build_features(df[df.fold == "train"])
+    va = build_features(df[df.fold == "val"])
+    te = build_features(df[df.fold == "test"])
     print(f"  sizes: train={len(tr['y'])} val={len(va['y'])} "
           f"test={len(te['y'])}", flush=True)
 
@@ -137,6 +126,7 @@ def run_main():
     ac_tr, (ac_va, ac_te) = to_angles(tr["cwsig"], va["cwsig"], te["cwsig"])
 
     # precompute statevectors once per representation
+    print("computing statevectors (quantum + classical walk) ...", flush=True)
     Sq = {k: qk.statevectors(v) for k, v in
           {"tr": aq_tr, "va": aq_va, "te": aq_te}.items()}
     Sc = {k: qk.statevectors(v) for k, v in
@@ -147,25 +137,31 @@ def run_main():
 
     res = {}
     # M1: quantum-walk + quantum kernel  (PROPOSED)
+    print("[1/6] QWalk+QKernel (precomputed SVM, O(N^2)) ...", flush=True)
     res["QWalk+QKernel (proposed)"] = _eval_precomputed(
         qgram(Sq["tr"], Sq["tr"]), tr["y"], qgram(Sq["va"], Sq["tr"]), va["y"],
         qgram(Sq["te"], Sq["tr"]), te["y"])
     # M2: quantum-walk + RBF
+    print("[2/6] QWalk + RBF ...", flush=True)
     res["QWalk + RBF"] = _eval_rbf(tr["qsig"], tr["y"], va["qsig"], va["y"],
                                    te["qsig"], te["y"])
     # M3: classical-walk + quantum kernel
+    print("[3/6] ClassWalk + QKernel ...", flush=True)
     res["ClassWalk + QKernel"] = _eval_precomputed(
         qgram(Sc["tr"], Sc["tr"]), tr["y"], qgram(Sc["va"], Sc["tr"]), va["y"],
         qgram(Sc["te"], Sc["tr"]), te["y"])
     # M4: classical-walk + RBF
+    print("[4/6] ClassWalk + RBF ...", flush=True)
     res["ClassWalk + RBF"] = _eval_rbf(tr["cwsig"], tr["y"], va["cwsig"],
                                        va["y"], te["cwsig"], te["y"])
     # M5: WL kernel (1-WL reference)
+    print("[5/6] WL-kernel ...", flush=True)
     res["WL-kernel (1-WL ref)"] = _eval_precomputed(
         QW.wl_kernel_matrix(tr["wl"]), tr["y"],
         QW.wl_kernel_matrix(va["wl"], tr["wl"]), va["y"],
         QW.wl_kernel_matrix(te["wl"], tr["wl"]), te["y"])
     # M6: GraphCodeBERT + RBF (vector baseline)
+    print("[6/6] GraphCodeBERT + RBF ...", flush=True)
     res["GraphCodeBERT + RBF"] = _eval_rbf(tr["emb"], tr["y"], va["emb"],
                                            va["y"], te["emb"], te["y"])
 
@@ -191,32 +187,52 @@ def _primary_cwe(s):
     return None
 
 
-def run_zeroday(top_k=4, train_n=500, test_pos=60, test_neg=240):
+def _slice(feat, uids):
+    """Index precomputed features by a set of uids (preserving order)."""
+    pos = {u: i for i, u in enumerate(feat["uid"])}
+    idx = [pos[u] for u in uids if u in pos]
+    return {"qsig": feat["qsig"][idx],
+            "wl": [feat["wl"][i] for i in idx],
+            "y": feat["y"][idx]}
+
+
+def run_zeroday(top_k=4, neg_test_frac=0.2):
+    """Leave-one-CWE-out on FULL data: train on all other-CWE vuln + 80% of
+    normals, test on ALL held-out-CWE vuln + the held-out 20% of normals.
+    Features (CPG quantum-walk + WL) are built ONCE over all rows, then sliced
+    per CWE."""
+    import pandas as pd
     df = D.load()
     df = df.copy()
     df["pcwe"] = df["cwe"].map(_primary_cwe)
     vuln = df[(df.label == 1) & df["pcwe"].notna()]
-    counts = vuln["pcwe"].value_counts()
-    cwes = list(counts.index[:top_k])
+    cwes = list(vuln["pcwe"].value_counts().index[:top_k])
     print("zero-day held-out CWEs:", cwes, flush=True)
+
+    # split normals once into train / test pools (disjoint, shared across CWEs)
+    normals = df[df.label == 0]
+    rng = np.random.default_rng(0)
+    neg_test = set(rng.choice(normals["uid"].to_numpy(),
+                              int(neg_test_frac * len(normals)), replace=False))
+    neg_train_uids = [u for u in normals["uid"] if u not in neg_test]
+    neg_test_uids = list(neg_test)
+
+    # build features ONCE over every row used anywhere in the protocol
+    used = pd.concat([vuln, normals])
+    print(f"building zero-day features once over {len(used)} rows ...",
+          flush=True)
+    feat = build_features(used)
+    print(f"  features built for {len(feat['y'])} rows", flush=True)
 
     qk = QK.QuantumKernel(n_qubits=N_QUBITS, reps=2)
     rows = {}
     for c in cwes:
-        rng = np.random.default_rng(hash(c) % 2**31)
-        # TRAIN: vuln of other CWEs + normals ; TEST positives: held-out CWE
-        tr_pos = df[(df.label == 1) & (df.pcwe.notna()) & (df.pcwe != c)]
-        tr_neg = df[df.label == 0]
-        te_pos = vuln[vuln.pcwe == c]
+        tr_pos = vuln[vuln.pcwe != c]["uid"].tolist()
+        te_pos = vuln[vuln.pcwe == c]["uid"].tolist()
         if len(te_pos) < 15:
             continue
-        tr_pos = tr_pos.sample(min(train_n // 2, len(tr_pos)), random_state=0)
-        tr_neg = tr_neg.sample(min(train_n // 2, len(tr_neg)), random_state=0)
-        te_pos = te_pos.sample(min(test_pos, len(te_pos)), random_state=0)
-        te_neg = df[df.label == 0].drop(tr_neg.index, errors="ignore").sample(
-            test_neg, random_state=1)
-        tr = build_features(__import__("pandas").concat([tr_pos, tr_neg]))
-        te = build_features(__import__("pandas").concat([te_pos, te_neg]))
+        tr = _slice(feat, tr_pos + neg_train_uids)
+        te = _slice(feat, te_pos + neg_test_uids)
         if len(set(te["y"])) < 2:
             continue
         # proposed quantum-walk + quantum kernel
@@ -233,10 +249,12 @@ def run_zeroday(top_k=4, train_n=500, test_pos=60, test_neg=240):
         m2 = SVC(C=10, kernel="precomputed").fit(Ktr2, tr["y"])
         s2 = m2.decision_function(Kte2)
         mw = M.classification_metrics(te["y"], (s2 > 0).astype(int), s2)
-        rows[c] = {"n_test_pos": int((te["y"] == 1).sum()),
+        rows[c] = {"n_train": int(len(tr["y"])),
+                   "n_test_pos": int((te["y"] == 1).sum()),
                    "QWalk_AUPR": mq["AUPR"], "QWalk_REC": mq["REC"],
                    "WL_AUPR": mw["AUPR"], "WL_REC": mw["REC"]}
-        print(f"  {c}: QWalk AUPR={mq['AUPR']:.3f} REC={mq['REC']:.3f} | "
+        print(f"  {c}: n_train={len(tr['y'])} test_pos={int((te['y']==1).sum())}"
+              f" | QWalk AUPR={mq['AUPR']:.3f} REC={mq['REC']:.3f} | "
               f"WL AUPR={mw['AUPR']:.3f} REC={mw['REC']:.3f}", flush=True)
     return rows
 
